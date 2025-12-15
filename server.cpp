@@ -25,9 +25,25 @@
 // 添加concurrencpp库头文件
 #include "E:\code\meeting\base_module\msg_bus\dpd\inc\concurrencpp\concurrencpp.h"
 
-// 全局concurrencpp运行时
-static concurrencpp::runtime g_runtime;
-static concurrencpp::thread_pool_executor &g_thread_pool = g_runtime.thread_pool_executor();
+// 全局concurrencpp运行时指针
+static concurrencpp::runtime *g_runtime = nullptr;
+// 多线程池执行器，用于实现callid的线程亲和性
+static std::vector<concurrencpp::thread_pool_executor *> g_thread_pools;
+static const int THREAD_POOL_COUNT = 16;  // 线程池数量，与线程数一致
+
+// 注册事件轮询计数器（原子操作）
+static std::atomic<size_t> register_event_counter(0);
+
+// CallID哈希函数，将相同callid的请求分配到同一个线程执行器
+inline size_t hash_callid(const std::string &callid) {
+    std::hash<std::string> hasher;
+    return hasher(callid) % THREAD_POOL_COUNT;
+}
+
+// 注册事件轮询分配函数
+inline size_t get_next_register_thread_index() {
+    return register_event_counter++ % THREAD_POOL_COUNT;
+}
 
 
 // 协程相关宏定义
@@ -59,8 +75,9 @@ struct CallSession {
 // 用户管理类
 class UserManager {
 private:
-    std::map<std::string, UserRegistration> users;  // 用户注册信息表
+    std::map<std::string, std::shared_ptr<UserRegistration>> users;  // 用户注册信息表（智能指针管理）
     su_home_t *home;  // 内存分配器
+    std::mutex users_mutex;  // 用户表互斥锁
     
 public:
     UserManager(su_home_t *h) : home(h) {}
@@ -68,11 +85,13 @@ public:
     // 注册用户
     bool registerUser(const std::string &user, const std::string &contact_uri, 
                       const std::string &call_id, int expires) {
-        UserRegistration reg;
-        reg.user = user;
-        reg.contact_uri = contact_uri;
-        reg.call_id = call_id;
-        reg.expires = time(NULL) + expires;
+        std::lock_guard<std::mutex> lock(users_mutex);
+        
+        auto reg = std::make_shared<UserRegistration>();
+        reg->user = user;
+        reg->contact_uri = contact_uri;
+        reg->call_id = call_id;
+        reg->expires = time(NULL) + expires;
         
         users[user] = reg;
         printf("User %s registered with contact %s, expires in %d seconds\n", 
@@ -82,8 +101,10 @@ public:
     
     // 注销用户
     bool unregisterUser(const std::string &user, const std::string &call_id) {
+        std::lock_guard<std::mutex> lock(users_mutex);
+        
         auto it = users.find(user);
-        if (it != users.end() && it->second.call_id == call_id) {
+        if (it != users.end() && it->second->call_id == call_id) {
             users.erase(it);
             printf("User %s unregistered\n", user.c_str());
             return true;
@@ -92,26 +113,30 @@ public:
     }
     
     // 获取用户注册信息
-    UserRegistration *getUserRegistration(const std::string &user) {
+    std::shared_ptr<UserRegistration> getUserRegistration(const std::string &user) {
+        std::lock_guard<std::mutex> lock(users_mutex);
+        
         auto it = users.find(user);
         if (it != users.end()) {
             // 检查是否过期
-            if (time(NULL) < it->second.expires) {
-                return &it->second;
+            if (time(NULL) < it->second->expires) {
+                return it->second;
             } else {
                 // 已过期，移除
                 users.erase(it);
             }
         }
-        return NULL;
+        return nullptr;
     }
     
     // 清理过期用户
     void cleanupExpiredUsers() {
+        std::lock_guard<std::mutex> lock(users_mutex);
+        
         time_t now = time(NULL);
         for (auto it = users.begin(); it != users.end();) {
-            if (it->second.expires <= now) {
-                printf("User %s registration expired\n", it->second.user.c_str());
+            if (it->second->expires <= now) {
+                printf("User %s registration expired\n", it->second->user.c_str());
                 it = users.erase(it);
             } else {
                 ++it;
@@ -123,9 +148,20 @@ public:
 // B2B呼叫管理类
 class B2BCallManager {
 private:
-    std::map<std::string, CallSession> calls;  // 呼叫会话表
+    // 分表结构：每个线程对应一个呼叫表
+    struct CallTable {
+        std::map<std::string, CallSession> calls;  // 呼叫会话表
+    };
+    
+    CallTable call_tables[THREAD_POOL_COUNT];  // 分表数组，与线程数一致
     su_home_t *home;  // 内存分配器
     UserManager *user_manager;  // 用户管理器
+    
+    // 根据callid获取对应的表
+    CallTable &getCallTable(const std::string &call_id) {
+        size_t index = hash_callid(call_id);
+        return call_tables[index];
+    }
     
 public:
     B2BCallManager(su_home_t *h, UserManager *um) : home(h), user_manager(um) {}
@@ -135,6 +171,8 @@ public:
                                   const std::string &from_user, 
                                   const std::string &to_user, 
                                   nua_handle_t *incoming_nh) {
+        CallTable &table = getCallTable(call_id);
+        
         CallSession session;
         session.call_id = call_id;
         session.from_user = from_user;
@@ -144,16 +182,18 @@ public:
         session.established = false;
         session.rtp_socket = -1;
         
-        calls[call_id] = session;
+        table.calls[call_id] = session;
         printf("Created call session %s from %s to %s\n", 
                call_id.c_str(), from_user.c_str(), to_user.c_str());
-        return &calls[call_id];
+        return &table.calls[call_id];
     }
     
     // 获取呼叫会话
     CallSession *getCallSession(const std::string &call_id) {
-        auto it = calls.find(call_id);
-        if (it != calls.end()) {
+        CallTable &table = getCallTable(call_id);
+        
+        auto it = table.calls.find(call_id);
+        if (it != table.calls.end()) {
             return &it->second;
         }
         return NULL;
@@ -161,13 +201,15 @@ public:
     
     // 移除呼叫会话
     void removeCallSession(const std::string &call_id) {
-        auto it = calls.find(call_id);
-        if (it != calls.end()) {
+        CallTable &table = getCallTable(call_id);
+        
+        auto it = table.calls.find(call_id);
+        if (it != table.calls.end()) {
             // 清理资源
             if (it->second.rtp_socket > 0) {
                 close(it->second.rtp_socket);
             }
-            calls.erase(it);
+            table.calls.erase(it);
             printf("Removed call session %s\n", call_id.c_str());
         }
     }
@@ -290,6 +332,30 @@ void my_logger(void *stream, char const *fmt, va_list ap) {
 /*========== 协程相关函数 ==========*/
 /* 注意：已使用concurrencpp库替代原来的sofia-sip协程实现 */
 
+/* 异步处理所需的注册事件数据结构体 */
+typedef struct async_register_data {
+    coroutine_data_t *data;
+    nua_event_t event;
+    int status;
+    char *phrase;  // 复制的phrase
+    nua_t *nua;
+    nua_handle_t *nh;  // 需要增加引用计数
+    sip_t *sip;  // 复制的SIP消息
+    tagi_t *tags;  // 复制的标签
+} async_register_data_t;
+
+/* 异步处理所需的呼叫事件数据结构体 */
+typedef struct async_call_data {
+    coroutine_data_t *data;
+    nua_event_t event;
+    int status;
+    char *phrase;  // 复制的phrase
+    nua_t *nua;
+    nua_handle_t *nh;  // 需要增加引用计数
+    sip_t *sip;  // 复制的SIP消息
+    tagi_t *tags;  // 复制的标签
+} async_call_data_t;
+
 /* 注册事件协程处理函数 - 在concurrencpp线程池中运行 */
 static concurrencpp::result<void> process_register_event_async(coroutine_data_t *data, 
                                    nua_event_t event, 
@@ -352,8 +418,67 @@ static void process_register_event(coroutine_data_t *data,
                                    nua_handle_t *nh, 
                                    sip_t const *sip, 
                                    tagi_t tags[]) {
-    // 提交异步任务到concurrencpp线程池
-    g_thread_pool.submit(process_register_event_async, data, event, status, phrase, nua, nh, sip, tags);
+    // 创建异步处理数据结构体
+    async_register_data_t *async_data = (async_register_data_t *)malloc(sizeof(async_register_data_t));
+    if (!async_data) {
+        printf("错误: 分配异步数据内存失败\n");
+        return;
+    }
+    
+    // 复制基本数据
+    async_data->data = data;
+    async_data->event = event;
+    async_data->status = status;
+    async_data->nua = nua;
+    
+    // 复制phrase
+    if (phrase) {
+        async_data->phrase = strdup(phrase);
+    } else {
+        async_data->phrase = NULL;
+    }
+    
+    // 增加nua_handle引用计数
+    async_data->nh = nua_handle_ref(nh);
+    
+    // 复制SIP消息
+    if (sip) {
+        async_data->sip = sip_dup(data->root, sip);
+    } else {
+        async_data->sip = NULL;
+    }
+    
+    // 使用轮询方式分配注册事件到不同线程执行器
+    size_t thread_index = get_next_register_thread_index();
+    auto thread_pool = g_thread_pools[thread_index];
+    
+    // 提交异步任务到选定的线程执行器
+    thread_pool->submit([async_data]() -> concurrencpp::result<void> {
+        // 调用异步处理函数
+        co_await process_register_event_async(
+            async_data->data, 
+            async_data->event, 
+            async_data->status, 
+            async_data->phrase, 
+            async_data->nua, 
+            async_data->nh, 
+            async_data->sip, 
+            NULL);  // 简化处理，忽略tags
+        
+        // 释放资源
+        if (async_data->phrase) {
+            free(async_data->phrase);
+        }
+        if (async_data->nh) {
+            nua_handle_destroy(async_data->nh);
+        }
+        if (async_data->sip) {
+            sip_free(async_data->sip);
+        }
+        free(async_data);
+        
+        co_return;
+    });
 }
 
 /* 从SDP中提取RTP信息 */
@@ -407,7 +532,7 @@ static concurrencpp::result<void> process_call_event_async(coroutine_data_t *dat
         
         // 检查被叫用户是否注册
         std::string to_user = sip->sip_to->a_url->url_user;
-        UserRegistration *reg = data->user_manager->getUserRegistration(to_user);
+        auto reg = data->user_manager->getUserRegistration(to_user);
         
         if (!reg) {
             printf("错误: 被叫用户 %s 未注册\n", to_user.c_str());
@@ -488,15 +613,83 @@ static concurrencpp::result<void> process_call_event_async(coroutine_data_t *dat
 
 /* 呼叫事件处理函数 - 提交到concurrencpp线程池 */
 static void process_call_event(coroutine_data_t *data, 
-                              nua_event_t event, 
-                              int status, 
-                              char const *phrase, 
-                              nua_t *nua, 
-                              nua_handle_t *nh, 
-                              sip_t const *sip, 
-                              tagi_t tags[]) {
-    // 提交异步任务到concurrencpp线程池
-    g_thread_pool.submit(process_call_event_async, data, event, status, phrase, nua, nh, sip, tags);
+                               nua_event_t event, 
+                               int status, 
+                               char const *phrase, 
+                               nua_t *nua, 
+                               nua_handle_t *nh, 
+                               sip_t const *sip, 
+                               tagi_t tags[]) {
+    // 创建异步处理数据结构体
+    async_call_data_t *async_data = (async_call_data_t *)malloc(sizeof(async_call_data_t));
+    if (!async_data) {
+        printf("错误: 分配异步数据内存失败\n");
+        return;
+    }
+    
+    // 复制基本数据
+    async_data->data = data;
+    async_data->event = event;
+    async_data->status = status;
+    async_data->nua = nua;
+    
+    // 复制phrase
+    if (phrase) {
+        async_data->phrase = strdup(phrase);
+    } else {
+        async_data->phrase = NULL;
+    }
+    
+    // 增加nua_handle引用计数
+    async_data->nh = nua_handle_ref(nh);
+    
+    // 复制SIP消息
+    if (sip) {
+        async_data->sip = sip_dup(data->root, sip);
+    } else {
+        async_data->sip = NULL;
+    }
+    
+    // 提取callid用于哈希分配线程
+    std::string callid;
+    if (sip && sip->sip_call_id && sip->sip_call_id->i_id) {
+        callid = sip->sip_call_id->i_id;
+    } else {
+        // 如果没有callid，使用随机分配
+        callid = std::to_string(rand());
+    }
+    
+    // 根据callid哈希选择线程执行器
+    size_t thread_index = hash_callid(callid);
+    auto thread_pool = g_thread_pools[thread_index];
+    
+    // 提交异步任务到选定的线程执行器
+    thread_pool->submit([async_data]() -> concurrencpp::result<void> {
+        // 调用异步处理函数
+        co_await process_call_event_async(
+            async_data->data, 
+            async_data->event, 
+            async_data->status, 
+            async_data->phrase, 
+            async_data->nua, 
+            async_data->nh, 
+            async_data->sip, 
+            NULL);  // 简化处理，忽略tags
+        
+        // 释放资源
+        if (async_data->phrase) {
+            free(async_data->phrase);
+        }
+        if (async_data->nh) {
+            nua_handle_destroy(async_data->nh);
+        }
+        if (async_data->sip) {
+            sip_free(async_data->sip);
+        }
+        free(async_data);
+        
+        co_return;
+    });
 }
 
 /*========== NUA回调函数（核心）==========*/
@@ -568,6 +761,18 @@ int main(int argc, char *argv[]) {
     su_init();
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+    
+    /* 初始化concurrencpp运行时和线程池 */
+    // 创建runtime，设置线程池大小为16（可根据系统资源调整）
+    concurrencpp::runtime_options options;
+    options.max_thread_pool_threads = THREAD_POOL_COUNT;  // 设置线程池大小
+    g_runtime = new concurrencpp::runtime(options);
+    
+    // 创建多个单线程执行器，用于实现callid的线程亲和性
+    g_thread_pools.resize(THREAD_POOL_COUNT);
+    for (int i = 0; i < THREAD_POOL_COUNT; i++) {
+        g_thread_pools[i] = &g_runtime->thread_pool_executor();
+    }
     
     /* 创建服务器上下文 */
     server_t server = {0};
@@ -668,6 +873,13 @@ int main(int argc, char *argv[]) {
     
     if (server.root)
         su_root_destroy(server.root);
+    
+    /* 清理concurrencpp运行时 */
+    if (g_runtime) {
+        delete g_runtime;
+        g_runtime = nullptr;
+        g_thread_pool = nullptr;
+    }
     
     su_deinit();
     printf("服务器已关闭\n");
