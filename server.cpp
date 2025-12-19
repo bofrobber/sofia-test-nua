@@ -442,7 +442,7 @@ static void process_register_event(coroutine_data_t *data,
     async_data->nh = nua_handle_ref(nh);
     
     // 复制SIP消息
-    if (sip) {
+if (sip) {
         async_data->sip = sip_dup(data->root, sip);
     } else {
         async_data->sip = NULL;
@@ -586,7 +586,7 @@ static concurrencpp::result<void> process_call_event_async(coroutine_data_t *dat
                 printf("\n=== concurrencpp协程处理挂断请求 ===\n");
                 printf("Call-ID: %s\n", call_id.c_str());
                 
-                // 发送200 OK响应
+// 发送200 OK响应
                 nua_respond(nh, 200, "OK", TAG_END());
                 
                 // 向另一方发送BYE
@@ -749,6 +749,14 @@ void nua_callback(nua_event_t event,
 /*========== 主函数 ==========*/
 
 /* 信号处理 */
+std::string url_as_string(sip_uri_t const* url) {
+    if (!url) return "";
+    char buf[1024];
+    sip_url_e(url, buf, sizeof(buf));
+    return std::string(buf);
+}
+
+/* 信号处理 */
 static void signal_handler(int signum) {
     printf("\n收到信号 %d，正在关闭服务器...\n", signum);
     if (G) {
@@ -768,10 +776,14 @@ int main(int argc, char *argv[]) {
     options.max_thread_pool_threads = THREAD_POOL_COUNT;  // 设置线程池大小
     g_runtime = new concurrencpp::runtime(options);
     
+    // 修改main函数中的线程池创建代码
     // 创建多个单线程执行器，用于实现callid的线程亲和性
-    g_thread_pools.resize(THREAD_POOL_COUNT);
+    g_thread_pools.reserve(THREAD_POOL_COUNT);
     for (int i = 0; i < THREAD_POOL_COUNT; i++) {
-        g_thread_pools[i] = &g_runtime->thread_pool_executor();
+        concurrencpp::thread_pool_executor_options options;
+        options.max_thread_count = 1;  // 每个池子1个线程，实现线程隔离
+        options.thread_name = "sip-worker-" + std::to_string(i);
+        g_thread_pools.emplace_back(std::make_shared<concurrencpp::thread_pool_executor>(options));
     }
     
     /* 创建服务器上下文 */
